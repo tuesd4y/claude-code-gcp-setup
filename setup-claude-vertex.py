@@ -12,6 +12,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -21,6 +22,7 @@ from pathlib import Path
 
 GCLOUD_CONFIG_NAME = "claude-code"
 ZSHRC_PATH = Path.home() / ".zshrc"
+CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 SETUP_COMMENT = "# claude-code-vertex-setup"
 
 ENV_VARS = {
@@ -77,6 +79,39 @@ def prompt_yes_no(question, default=True):
         if response in ("n", "no"):
             return False
         print("Please enter 'y' or 'n'.")
+
+
+def check_claude_settings():
+    """Check for and remove apiKeyHelper from Claude settings if present."""
+    if not CLAUDE_SETTINGS_PATH.exists():
+        return True
+
+    print_step("Checking Claude settings for conflicting configuration...")
+
+    try:
+        settings = json.loads(CLAUDE_SETTINGS_PATH.read_text())
+    except (json.JSONDecodeError, IOError) as e:
+        print_warn(f"Could not read {CLAUDE_SETTINGS_PATH}: {e}")
+        return True
+
+    if "apiKeyHelper" not in settings:
+        print_ok("No conflicting apiKeyHelper found.")
+        return True
+
+    helper_value = settings["apiKeyHelper"]
+    print(f"\n   Found apiKeyHelper in Claude settings:")
+    print(f"   {helper_value}")
+    print()
+    print("   This conflicts with Vertex AI authentication and must be removed.")
+
+    if not prompt_yes_no("   Remove apiKeyHelper from settings?"):
+        print_warn("Cannot proceed with apiKeyHelper configured.")
+        return False
+
+    del settings["apiKeyHelper"]
+    CLAUDE_SETTINGS_PATH.write_text(json.dumps(settings, indent=2) + "\n")
+    print_ok("Removed apiKeyHelper from Claude settings.")
+    return True
 
 
 def check_gcloud_installed():
@@ -452,6 +487,10 @@ def main():
 
     print_header("Claude Code + GCP Vertex AI Setup")
     print("   Tip: Run with --undo to revert to standard Claude Code\n")
+
+    # Check for conflicting Claude settings (e.g., from Unbound)
+    if not check_claude_settings():
+        return 1
 
     # Check prerequisites
     if not check_gcloud_installed():
