@@ -1,6 +1,8 @@
 # Claude Code on GCP Vertex AI Setup
 
-A setup script for macOS users who want to use [Claude Code](https://claude.ai/code) via Google Cloud Vertex AI.
+A setup script for macOS users who want to use [Claude Code](https://docs.anthropic.com/en/docs/claude-code) via Google Cloud Vertex AI.
+
+See the [official Vertex AI documentation](https://code.claude.com/docs/en/google-vertex-ai) for full details.
 
 ## What it does
 
@@ -40,6 +42,12 @@ CLOUD_ML_REGION=global
 ANTHROPIC_VERTEX_PROJECT_ID=<your-project>
 ```
 
-## See also
+## Undo
 
-- [Claude Code Vertex AI documentation](https://docs.anthropic.com/en/docs/claude-code/bedrock-vertex#google-cloud-vertex-ai)
+To disable Vertex AI mode and revert to standard Claude Code:
+
+```bash
+python3 setup-claude-vertex.py --undo
+```
+
+This comments out the environment variables in your `~/.zshrc`.

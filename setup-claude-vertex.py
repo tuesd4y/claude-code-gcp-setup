@@ -7,9 +7,11 @@ Vertex AI. It creates a dedicated gcloud configuration to avoid interfering with
 your default profile.
 
 Usage:
-    python3 setup-claude-vertex.py
+    python3 setup-claude-vertex.py          # Configure Vertex AI
+    python3 setup-claude-vertex.py --undo   # Revert to standard Claude Code
 """
 
+import argparse
 import os
 import re
 import subprocess
@@ -336,6 +338,71 @@ def update_zshrc(project_id):
     return True
 
 
+# All variables that should be managed (commented/uncommented) by undo
+ALL_MANAGED_VARS = [
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLOUDSDK_ACTIVE_CONFIG_NAME",
+    "CLOUD_ML_REGION",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+]
+
+
+def undo_zshrc():
+    """Comment out the Vertex AI environment variables in ~/.zshrc."""
+    print_step(f"Commenting out Vertex AI variables in {ZSHRC_PATH}...")
+
+    if not ZSHRC_PATH.exists():
+        print_warn(f"{ZSHRC_PATH} does not exist. Nothing to undo.")
+        return True
+
+    content = ZSHRC_PATH.read_text()
+    lines = content.split("\n")
+    changes_made = []
+
+    for var_name in ALL_MANAGED_VARS:
+        # Match both commented and uncommented export lines for this variable
+        pattern = rf"^(\s*)(export\s+{re.escape(var_name)}\s*=.*)$"
+        for i, line in enumerate(lines):
+            match = re.match(pattern, line)
+            if match:
+                indent, export_part = match.groups()
+                # Check if already commented
+                if not line.strip().startswith("#"):
+                    lines[i] = f"{indent}# {export_part}"
+                    changes_made.append(f"Commented out {var_name}")
+                break
+
+    if changes_made:
+        new_content = "\n".join(lines)
+        if not new_content.endswith("\n"):
+            new_content += "\n"
+        ZSHRC_PATH.write_text(new_content)
+        for change in changes_made:
+            print_ok(change)
+    else:
+        print_ok("No Vertex AI variables found to comment out.")
+
+    return True
+
+
+def print_undo_summary():
+    """Print summary after undo operation."""
+    print_header("Undo Complete!")
+
+    print("The Vertex AI environment variables have been commented out.")
+    print()
+    print("Next steps:")
+    print("  1. Apply the changes:")
+    print(f"     source {ZSHRC_PATH}")
+    print()
+    print("  2. Or open a new terminal window")
+    print()
+    print("  3. Claude Code will now use the standard Anthropic API")
+    print()
+    print("To re-enable Vertex AI, run this script again without --undo.")
+    print()
+
+
 def print_summary(project_id):
     """Print final summary and next steps."""
     print_header("Setup Complete!")
@@ -356,9 +423,35 @@ def print_summary(project_id):
     print("     claude")
     print()
 
+    print("To revert to standard Claude Code (non-Vertex), run:")
+    print("     python3 setup-claude-vertex.py --undo")
+    print()
+
+
+def parse_args():
+    """Parse command line arguments."""
+    parser = argparse.ArgumentParser(
+        description="Setup Claude Code with GCP Vertex AI"
+    )
+    parser.add_argument(
+        "--undo",
+        action="store_true",
+        help="Revert to standard Claude Code by commenting out Vertex AI variables",
+    )
+    return parser.parse_args()
+
 
 def main():
+    args = parse_args()
+
+    if args.undo:
+        print_header("Claude Code + GCP Vertex AI - Undo")
+        undo_zshrc()
+        print_undo_summary()
+        return 0
+
     print_header("Claude Code + GCP Vertex AI Setup")
+    print("   Tip: Run with --undo to revert to standard Claude Code\n")
 
     # Check prerequisites
     if not check_gcloud_installed():
