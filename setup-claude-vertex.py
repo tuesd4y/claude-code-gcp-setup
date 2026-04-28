@@ -25,6 +25,10 @@ ZSHRC_PATH = Path.home() / ".zshrc"
 CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 SETUP_COMMENT = "# claude-code-vertex-setup"
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+MOBILECONFIG_TEMPLATE_PATH = SCRIPT_DIR / "Claude.mobileconfig.template"
+MOBILECONFIG_OUTPUT_PATH = SCRIPT_DIR / "Claude.mobileconfig"
+
 ENV_VARS = {
     "CLAUDE_CODE_USE_VERTEX": "1",
     "CLOUDSDK_ACTIVE_CONFIG_NAME": GCLOUD_CONFIG_NAME,
@@ -379,6 +383,33 @@ def update_zshrc(project_id):
     return True
 
 
+def generate_mobileconfig(project_id):
+    """Render Claude.mobileconfig from the template with the project ID substituted."""
+    print_step(f"Generating {MOBILECONFIG_OUTPUT_PATH.name} for Claude Desktop...")
+
+    if not MOBILECONFIG_TEMPLATE_PATH.exists():
+        print_warn(f"Template not found at {MOBILECONFIG_TEMPLATE_PATH}; skipping.")
+        return True
+
+    template = MOBILECONFIG_TEMPLATE_PATH.read_text()
+    if "{{PROJECT_ID}}" not in template:
+        print_warn("Template has no {{PROJECT_ID}} placeholder; writing as-is.")
+
+    MOBILECONFIG_OUTPUT_PATH.write_text(template.replace("{{PROJECT_ID}}", project_id))
+    print_ok(f"Wrote {MOBILECONFIG_OUTPUT_PATH}")
+    return True
+
+
+def remove_mobileconfig():
+    """Delete the generated Claude.mobileconfig if present."""
+    if not MOBILECONFIG_OUTPUT_PATH.exists():
+        return True
+    print_step(f"Removing generated {MOBILECONFIG_OUTPUT_PATH.name}...")
+    MOBILECONFIG_OUTPUT_PATH.unlink()
+    print_ok(f"Deleted {MOBILECONFIG_OUTPUT_PATH}")
+    return True
+
+
 # All variables that should be managed (commented/uncommented) by undo
 ALL_MANAGED_VARS = [
     "CLAUDE_CODE_USE_VERTEX",
@@ -464,6 +495,13 @@ def print_summary(project_id):
     print("     claude")
     print()
 
+    if MOBILECONFIG_OUTPUT_PATH.exists():
+        print("Claude Desktop configuration profile generated:")
+        print(f"     {MOBILECONFIG_OUTPUT_PATH}")
+        print("  Double-click the file, then approve it under")
+        print("  System Settings > General > Device Management.")
+        print()
+
     print("To revert to standard Claude Code (non-Vertex), run:")
     print("     python3 setup-claude-vertex.py --undo")
     print()
@@ -488,6 +526,7 @@ def main():
     if args.undo:
         print_header("Claude Code + GCP Vertex AI - Undo")
         undo_zshrc()
+        remove_mobileconfig()
         print_undo_summary()
         return 0
 
@@ -535,6 +574,9 @@ def main():
     # Update shell configuration
     if not update_zshrc(project_id):
         return 1
+
+    # Generate Claude Desktop mobileconfig from template
+    generate_mobileconfig(project_id)
 
     # Print summary
     print_summary(project_id)
