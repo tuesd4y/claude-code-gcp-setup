@@ -128,6 +128,12 @@ def check_gcloud_installed():
     return True
 
 
+def is_vertexai_project(project_id):
+    """Check if a project name suggests Vertex AI usage (matches 'vertexai' or 'vertex-ai')."""
+    normalized = project_id.lower().replace("-", "")
+    return "vertexai" in normalized
+
+
 def get_gcloud_projects():
     """Get list of accessible GCP projects, prioritizing vertexai matches."""
     print_step("Fetching your GCP projects...")
@@ -138,8 +144,8 @@ def get_gcloud_projects():
     projects = [p.strip() for p in result.stdout.strip().split("\n") if p.strip()]
 
     # Sort: vertexai matches first, then alphabetically
-    vertexai_projects = sorted([p for p in projects if "vertexai" in p.lower()])
-    other_projects = sorted([p for p in projects if "vertexai" not in p.lower()])
+    vertexai_projects = sorted([p for p in projects if is_vertexai_project(p)])
+    other_projects = sorted([p for p in projects if not is_vertexai_project(p)])
 
     return vertexai_projects, other_projects
 
@@ -172,7 +178,7 @@ def select_project(project_tuple):
         print()
 
     for i, project in enumerate(display_projects, 1):
-        marker = " *" if "vertexai" in project.lower() else ""
+        marker = " *" if is_vertexai_project(project) else ""
         print(f"  [{i}] {project}{marker}")
 
     print(f"\n  [0] Enter a different project ID")
