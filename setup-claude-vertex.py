@@ -50,6 +50,7 @@ LITELLM_PUBLISHERS = [
 ]
 
 LITELLM_SKIP_KEYWORDS = {"tts", "embedding", "image", "audio", "computer-use", "live"}
+LITELLM_SKIP_MODELS = {"claude-opus-4-1"}
 
 LITELLM_FACTORY_MARKER = "litellm-vertex"
 
@@ -456,6 +457,8 @@ def discover_vertex_models(project_id):
 
             if any(kw in model_name for kw in LITELLM_SKIP_KEYWORDS):
                 continue
+            if model_name in LITELLM_SKIP_MODELS:
+                continue
 
             if version_id and version_id != "default":
                 litellm_model = f"vertex_ai/{model_name}@{version_id}"
@@ -501,7 +504,8 @@ def select_litellm_models(models):
             idx += 1
 
     all_models = ga_models + preview_models
-    print(f"\n  Enter model numbers separated by commas, or press Enter for all GA models.")
+    print(f"\n  Enter model numbers separated by commas, press Enter for all GA models,")
+    print(f"  or 'all' for all models including previews.")
 
     while True:
         choice = input("\nSelect models: ").strip()
@@ -509,6 +513,9 @@ def select_litellm_models(models):
             selected = ga_models if ga_models else all_models
             print_ok(f"Selected {len(selected)} model(s).")
             return selected
+        if choice.lower() == "all":
+            print_ok(f"Selected all {len(all_models)} model(s).")
+            return all_models
 
         try:
             indices = [int(x.strip()) for x in choice.split(",")]
@@ -686,7 +693,7 @@ def print_litellm_summary():
     print("Next steps:")
     print()
     print("  1. Install LiteLLM (if not already installed):")
-    print("     uv tool install --python 3.13 'litellm[proxy]'")
+    print("     uv tool install --python 3.13 --with google-cloud-aiplatform 'litellm[proxy]'")
     print()
     print("  2. Start the proxy:")
     print(f"     litellm --config {LITELLM_CONFIG_PATH} --port {LITELLM_DEFAULT_PORT}")
