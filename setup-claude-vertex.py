@@ -7,8 +7,10 @@ Vertex AI. It creates a dedicated gcloud configuration to avoid interfering with
 your default profile.
 
 Usage:
-    python3 setup-claude-vertex.py          # Configure Vertex AI
-    python3 setup-claude-vertex.py --undo   # Revert to standard Claude Code
+    python3 setup-claude-vertex.py            # Configure Vertex AI
+    python3 setup-claude-vertex.py --undo     # Revert to standard Claude Code
+    python3 setup-claude-vertex.py --litellm  # Generate LiteLLM proxy + Factory config
+    python3 setup-claude-vertex.py --litellm --undo  # Remove LiteLLM config
 """
 
 import argparse
@@ -34,6 +36,22 @@ ENV_VARS = {
     "CLOUDSDK_ACTIVE_CONFIG_NAME": GCLOUD_CONFIG_NAME,
     "CLOUD_ML_REGION": "global",
 }
+
+# LiteLLM proxy configuration
+LITELLM_CONFIG_PATH = Path.home() / ".litellm" / "config.yaml"
+FACTORY_SETTINGS_PATH = Path.home() / ".factory" / "settings.json"
+LITELLM_DEFAULT_PORT = 4000
+LITELLM_DEFAULT_MASTER_KEY = "sk-litellm-local"
+ADC_PATH = Path.home() / ".config" / "gcloud" / "application_default_credentials.json"
+
+LITELLM_PUBLISHERS = [
+    {"filter": "claude", "publisher": "anthropic", "region": "us-east5"},
+    {"filter": "gemini", "publisher": "google", "region": "us-central1"},
+]
+
+LITELLM_SKIP_KEYWORDS = {"tts", "embedding", "image", "audio", "computer-use", "live"}
+
+LITELLM_FACTORY_MARKER = "litellm-vertex"
 
 
 def run_cmd(cmd, capture=True, env=None):
@@ -410,6 +428,285 @@ def remove_mobileconfig():
     return True
 
 
+def discover_vertex_models(project_id):
+    """Query Vertex AI Model Garden for available Claude and Gemini models."""
+    print_step("Discovering available models on Vertex AI...")
+
+    models = []
+    for pub in LITELLM_PUBLISHERS:
+        result = run_cmd(
+            f"gcloud ai model-garden models list"
+            f" --model-filter={pub['filter']}"
+            f" --billing-project={project_id}"
+            f" --format='value(name,versionId,launchStage)'"
+        )
+        if result.returncode != 0:
+            print_warn(f"Could not list {pub['publisher']} models: {result.stderr.strip()}")
+            continue
+
+        for line in result.stdout.strip().split("\n"):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+
+            full_name, version_id, stage = parts
+            model_name = full_name.split("/")[-1]
+
+            if any(kw in model_name for kw in LITELLM_SKIP_KEYWORDS):
+                continue
+
+            if version_id and version_id != "default":
+                litellm_model = f"vertex_ai/{model_name}@{version_id}"
+            else:
+                litellm_model = f"vertex_ai/{model_name}"
+
+            max_tokens = 16384 if pub["publisher"] == "anthropic" else 65536
+
+            models.append({
+                "name": model_name,
+                "litellm_model": litellm_model,
+                "region": pub["region"],
+                "publisher": pub["publisher"],
+                "stage": stage,
+                "max_output_tokens": max_tokens,
+            })
+
+    if models:
+        print_ok(f"Found {len(models)} model(s).")
+    else:
+        print_warn("No models discovered.")
+
+    return models
+
+
+def select_litellm_models(models):
+    """Let user select which discovered models to include."""
+    if not models:
+        return []
+
+    ga_models = [m for m in models if m["stage"] == "GA"]
+    preview_models = [m for m in models if m["stage"] != "GA"]
+
+    print("\nAvailable models:\n")
+    idx = 1
+    for m in ga_models:
+        print(f"  [{idx}] {m['name']}  ({m['region']})")
+        idx += 1
+    if preview_models:
+        print()
+        for m in preview_models:
+            print(f"  [{idx}] {m['name']}  ({m['region']}, {m['stage'].lower()})")
+            idx += 1
+
+    all_models = ga_models + preview_models
+    print(f"\n  Enter model numbers separated by commas, or press Enter for all GA models.")
+
+    while True:
+        choice = input("\nSelect models: ").strip()
+        if not choice:
+            selected = ga_models if ga_models else all_models
+            print_ok(f"Selected {len(selected)} model(s).")
+            return selected
+
+        try:
+            indices = [int(x.strip()) for x in choice.split(",")]
+            selected = []
+            for i in indices:
+                if i < 1 or i > len(all_models):
+                    print(f"   Invalid number: {i}. Must be 1-{len(all_models)}.")
+                    selected = []
+                    break
+                selected.append(all_models[i - 1])
+            if selected:
+                for m in selected:
+                    print_ok(f"Selected {m['name']}")
+                return selected
+        except ValueError:
+            print("   Please enter numbers separated by commas (e.g. 1,3).")
+
+
+def resolve_credentials_path():
+    """Find or prompt for a GCP credentials file path."""
+    print_step("Locating GCP credentials...")
+
+    if ADC_PATH.exists():
+        print_ok(f"Found ADC credentials at {ADC_PATH}")
+        if prompt_yes_no(f"   Use {ADC_PATH}?"):
+            return str(ADC_PATH)
+
+    print("\n   Enter the absolute path to a service-account JSON or ADC file.")
+    while True:
+        path_str = input("   Credentials file path: ").strip()
+        if not path_str:
+            print("   Path cannot be empty.")
+            continue
+        path = Path(path_str).expanduser().resolve()
+        if not path.exists():
+            print(f"   File not found: {path}")
+            if not prompt_yes_no("   Use this path anyway?", default=False):
+                continue
+        return str(path)
+
+
+def generate_litellm_config(project_id, models, credentials_path):
+    """Generate ~/.litellm/config.yaml for the selected models."""
+    config_dir = LITELLM_CONFIG_PATH.parent
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    print_step(f"Generating {LITELLM_CONFIG_PATH}...")
+
+    model_entries = []
+    for m in models:
+        entry = (
+            f"  - model_name: {m['name']}\n"
+            f"    litellm_params:\n"
+            f"      model: {m['litellm_model']}\n"
+            f"      vertex_project: {project_id}\n"
+            f"      vertex_location: {m['region']}\n"
+            f"      vertex_credentials: {credentials_path}"
+        )
+        model_entries.append(entry)
+
+    config = (
+        f"model_list:\n"
+        f"{''.join(chr(10) + e for e in model_entries)}\n"
+        f"\n"
+        f"litellm_settings:\n"
+        f"  drop_params: true\n"
+        f"\n"
+        f"general_settings:\n"
+        f"  master_key: {LITELLM_DEFAULT_MASTER_KEY}\n"
+    )
+
+    if LITELLM_CONFIG_PATH.exists():
+        print_warn(f"{LITELLM_CONFIG_PATH} already exists.")
+        if not prompt_yes_no("   Overwrite?"):
+            print("   Skipping config generation.")
+            return True
+
+    LITELLM_CONFIG_PATH.write_text(config)
+    print_ok(f"Wrote {LITELLM_CONFIG_PATH}")
+    return True
+
+
+def generate_factory_settings(models):
+    """Generate or update ~/.factory/settings.json with custom model entries."""
+    settings_dir = FACTORY_SETTINGS_PATH.parent
+    settings_dir.mkdir(parents=True, exist_ok=True)
+
+    print_step(f"Updating {FACTORY_SETTINGS_PATH}...")
+
+    settings = {}
+    if FACTORY_SETTINGS_PATH.exists():
+        try:
+            settings = json.loads(FACTORY_SETTINGS_PATH.read_text())
+        except (json.JSONDecodeError, IOError) as e:
+            print_warn(f"Could not read existing Factory settings: {e}")
+            if not prompt_yes_no("   Create fresh settings file?"):
+                print("   Skipping Factory settings.")
+                return True
+
+    existing_models = settings.get("customModels", [])
+    existing_names = {m.get("model") for m in existing_models}
+
+    base_url = f"http://localhost:{LITELLM_DEFAULT_PORT}/v1"
+    new_entries = []
+    for m in models:
+        if m["name"] in existing_names:
+            print_ok(f"{m['name']} already in Factory settings, skipping.")
+            continue
+        new_entries.append({
+            "model": m["name"],
+            "displayName": f"{m['name']} (Vertex)",
+            "baseUrl": base_url,
+            "apiKey": LITELLM_DEFAULT_MASTER_KEY,
+            "provider": "generic-chat-completion-api",
+            "maxOutputTokens": m["max_output_tokens"],
+            "_source": LITELLM_FACTORY_MARKER,
+        })
+
+    if new_entries:
+        settings["customModels"] = existing_models + new_entries
+        FACTORY_SETTINGS_PATH.write_text(json.dumps(settings, indent=2) + "\n")
+        for entry in new_entries:
+            print_ok(f"Added {entry['displayName']}")
+    else:
+        print_ok("No new models to add to Factory settings.")
+
+    return True
+
+
+def undo_litellm():
+    """Remove LiteLLM config and Factory settings entries."""
+    if LITELLM_CONFIG_PATH.exists():
+        print_step(f"Removing {LITELLM_CONFIG_PATH}...")
+        LITELLM_CONFIG_PATH.unlink()
+        print_ok(f"Deleted {LITELLM_CONFIG_PATH}")
+        config_dir = LITELLM_CONFIG_PATH.parent
+        if config_dir.exists() and not any(config_dir.iterdir()):
+            config_dir.rmdir()
+            print_ok(f"Removed empty {config_dir}")
+    else:
+        print_ok("No LiteLLM config to remove.")
+
+    if FACTORY_SETTINGS_PATH.exists():
+        print_step(f"Removing LiteLLM models from {FACTORY_SETTINGS_PATH}...")
+        try:
+            settings = json.loads(FACTORY_SETTINGS_PATH.read_text())
+        except (json.JSONDecodeError, IOError):
+            print_warn("Could not read Factory settings. Skipping.")
+            return True
+
+        existing = settings.get("customModels", [])
+        filtered = [m for m in existing if m.get("_source") != LITELLM_FACTORY_MARKER]
+        removed_count = len(existing) - len(filtered)
+
+        if removed_count > 0:
+            settings["customModels"] = filtered
+            FACTORY_SETTINGS_PATH.write_text(json.dumps(settings, indent=2) + "\n")
+            print_ok(f"Removed {removed_count} LiteLLM model(s) from Factory settings.")
+        else:
+            print_ok("No LiteLLM models found in Factory settings.")
+    else:
+        print_ok("No Factory settings to update.")
+
+    return True
+
+
+def print_litellm_summary():
+    """Print next steps after LiteLLM config generation."""
+    print_header("LiteLLM Proxy Setup Complete!")
+
+    print("Generated files:")
+    print(f"  - LiteLLM config: {LITELLM_CONFIG_PATH}")
+    print(f"  - Factory settings: {FACTORY_SETTINGS_PATH}")
+    print()
+    print("Next steps:")
+    print()
+    print("  1. Install LiteLLM (if not already installed):")
+    print("     uv tool install --python 3.13 'litellm[proxy]'")
+    print()
+    print("  2. Start the proxy:")
+    print(f"     litellm --config {LITELLM_CONFIG_PATH} --port {LITELLM_DEFAULT_PORT}")
+    print()
+    print("  3. Sanity check:")
+    print(f"     curl http://localhost:{LITELLM_DEFAULT_PORT}/v1/models \\")
+    print(f"       -H \"Authorization: Bearer {LITELLM_DEFAULT_MASTER_KEY}\"")
+    print()
+    print("  4. In Factory Droid: /model -> pick a Vertex model")
+    print()
+    print("Notes:")
+    print("  - Prompt caching does NOT work through LiteLLM (cache_control is dropped)")
+    print(f"  - Master key: {LITELLM_DEFAULT_MASTER_KEY}")
+    print(f"  - Claude on Vertex uses us-east5; Gemini uses us-central1")
+    print()
+    print("To remove the LiteLLM configuration:")
+    print("     python3 setup-claude-vertex.py --litellm --undo")
+    print()
+
+
 # All variables that should be managed (commented/uncommented) by undo
 ALL_MANAGED_VARS = [
     "CLAUDE_CODE_USE_VERTEX",
@@ -517,17 +814,62 @@ def parse_args():
         action="store_true",
         help="Revert to standard Claude Code by commenting out Vertex AI variables",
     )
+    parser.add_argument(
+        "--litellm",
+        action="store_true",
+        help="Generate LiteLLM proxy config and Factory Droid settings for Vertex AI",
+    )
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
 
+    if args.litellm and args.undo:
+        print_header("LiteLLM Proxy - Undo")
+        undo_litellm()
+        print("\nDone. LiteLLM configuration removed.\n")
+        return 0
+
     if args.undo:
         print_header("Claude Code + GCP Vertex AI - Undo")
         undo_zshrc()
         remove_mobileconfig()
         print_undo_summary()
+        return 0
+
+    if args.litellm:
+        print_header("LiteLLM Proxy + Factory Droid Setup")
+        print("   Generates config for routing Factory Droid through")
+        print("   a LiteLLM proxy to Vertex AI.\n")
+
+        if not check_gcloud_installed():
+            return 1
+
+        projects = get_gcloud_projects()
+        project_id = select_project(projects)
+        if not project_id:
+            print_warn("No project selected. Exiting.")
+            return 1
+
+        print(f"\n   Selected project: {project_id}\n")
+
+        discovered = discover_vertex_models(project_id)
+        if not discovered:
+            print_warn("No models found. Check that Vertex AI API is enabled")
+            print_warn(f"and your account has access to the project.")
+            return 1
+
+        models = select_litellm_models(discovered)
+        if not models:
+            print_warn("No models selected. Exiting.")
+            return 1
+
+        credentials_path = resolve_credentials_path()
+
+        generate_litellm_config(project_id, models, credentials_path)
+        generate_factory_settings(models)
+        print_litellm_summary()
         return 0
 
     print_header("Claude Code + GCP Vertex AI Setup")
